@@ -693,6 +693,7 @@ func TestReconcile_crossNamespaceGrants(t *testing.T) {
 	assertMembership(bankRead, true)
 	assertMembership(bankWrite, false)
 
+	require.NoError(t, cl.Delete(ctx, bankConfig))
 	require.NoError(t, cl.Delete(ctx, bank))
 	doReconcile(t, reconciler, bankRequest)
 	require.True(t, apierrors.IsNotFound(cl.Get(ctx, bankRequest.NamespacedName, bank)))
@@ -700,6 +701,7 @@ func TestReconcile_crossNamespaceGrants(t *testing.T) {
 	assertMembership(bankRead, false)
 	assert.Equal(t, 0, iamRemovals)
 
+	require.NoError(t, cl.Delete(ctx, prodConfig))
 	require.NoError(t, cl.Delete(ctx, prod))
 	doReconcile(t, reconciler, prodRequest)
 	assertMembership(prodRead, false)

@@ -62,8 +62,9 @@ type PostgreSQLUserReconciler struct {
 }
 
 const (
-	userFinalizer = "postgresqluser.lunar.tech/finalizer"
-	userNameField = "spec.name"
+	userFinalizer            = "postgresqluser.lunar.tech/finalizer"
+	userNameField            = "spec.name"
+	userGrantHostsAnnotation = "postgresql.lunar.tech/grant-hosts"
 )
 
 //+kubebuilder:rbac:groups=postgresql.lunar.tech,resources=postgresqlusers,verbs=get;list;watch;create;update;patch;delete
@@ -146,12 +147,16 @@ func (r *PostgreSQLUserReconciler) reconcile(ctx context.Context, reqLogger logr
 	if err := r.List(ctx, &users, client.MatchingFields{userNameField: user.Spec.Name}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list resources for PostgreSQL user %q: %w", user.Spec.Name, err)
 	}
-	var declarations []postgresqlv1alpha1.PostgreSQLUser
+	var declarations []grants.UserDeclaration
 	hasActiveUser := false
-	for _, declaration := range users.Items {
+	for i := range users.Items {
+		declaration := &users.Items[i]
 		hasActiveUser = hasActiveUser || declaration.DeletionTimestamp.IsZero()
 		if inList(declaration.Finalizers, userFinalizer) {
-			declarations = append(declarations, declaration)
+			declarations = append(declarations, grants.UserDeclaration{
+				User:       declaration,
+				GrantHosts: strings.Fields(declaration.Annotations[userGrantHostsAnnotation]),
+			})
 		}
 	}
 
@@ -176,7 +181,14 @@ func (r *PostgreSQLUserReconciler) reconcile(ctx context.Context, reqLogger logr
 		}
 	}
 
-	granterErr := r.Granter.SyncUsers(ctx, reqLogger, r.RolePrefix+roleName, declarations)
+	granterErr := r.Granter.SyncUsers(ctx, reqLogger, r.RolePrefix+roleName, declarations, func(declaration *postgresqlv1alpha1.PostgreSQLUser, hosts []string) error {
+		updated := declaration.DeepCopy()
+		if updated.Annotations == nil {
+			updated.Annotations = make(map[string]string)
+		}
+		updated.Annotations[userGrantHostsAnnotation] = strings.Join(hosts, " ")
+		return r.Patch(ctx, updated, client.MergeFromWithOptions(declaration, client.MergeFromWithOptimisticLock{}))
+	})
 	if deleting {
 		if granterErr != nil {
 			return ctrl.Result{}, granterErr

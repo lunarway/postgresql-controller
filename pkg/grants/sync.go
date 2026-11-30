@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-logr/logr"
 	lunarwayv1alpha1 "go.lunarway.com/postgresql-controller/api/v1alpha1"
+	"go.lunarway.com/postgresql-controller/pkg/kube"
 	"go.lunarway.com/postgresql-controller/pkg/postgres"
 	"go.uber.org/multierr"
 )
@@ -25,12 +26,18 @@ type serverAccess struct {
 	schemas []postgres.DatabaseSchema
 }
 
+type UserDeclaration struct {
+	User       *lunarwayv1alpha1.PostgreSQLUser
+	GrantHosts []string
+}
+
 // SyncUsers reconciles the union of grants from all resources for one login.
 // ConfigMap references and database discovery still use each resource's namespace.
-func (g *Granter) SyncUsers(ctx context.Context, log logr.Logger, roleName string, users []lunarwayv1alpha1.PostgreSQLUser) error {
-	hostAccesses, resolveErr := g.resolveUserAccesses(log, users)
-	result := resolveErr
-	canRevoke := resolveErr == nil
+// The controller records each declaration's grant hosts before applying its grants.
+func (g *Granter) SyncUsers(ctx context.Context, log logr.Logger, roleName string, users []UserDeclaration, recordHosts func(*lunarwayv1alpha1.PostgreSQLUser, []string) error) error {
+	hostAccesses, activeErr, cleanupErr := g.resolveUserAccesses(log, users, recordHosts)
+	result := multierr.Combine(activeErr, cleanupErr)
+	canRevoke := activeErr == nil
 	servers := make(map[serverIdentity]*serverAccess)
 	for host, accesses := range hostAccesses {
 		conn, identity, closeConn, err := g.connectToServer(ctx, host)
@@ -64,16 +71,18 @@ func (g *Granter) SyncUsers(ctx context.Context, log logr.Logger, roleName strin
 	return result
 }
 
-func (g *Granter) resolveUserAccesses(log logr.Logger, users []lunarwayv1alpha1.PostgreSQLUser) (HostAccess, error) {
-	// Use a single instant so that identifying expired grants and resolving
-	// active grants agree, including when a write window closes during a sync.
+func (g *Granter) resolveUserAccesses(log logr.Logger, users []UserDeclaration, recordHosts func(*lunarwayv1alpha1.PostgreSQLUser, []string) error) (HostAccess, error, error) {
+	// Use one instant throughout so a write window cannot move from active to
+	// expired partway through collecting the desired grants.
 	now := g.Now()
 	granter := *g
 	granter.Now = func() time.Time { return now }
 
 	hosts := make(HostAccess)
-	var result error
-	for _, user := range users {
+	var activeErr, cleanupErr error
+	for _, declaration := range users {
+		user := declaration.User
+		knownHosts := declaration.GrantHosts
 		var reads []lunarwayv1alpha1.AccessSpec
 		if user.Spec.Read != nil {
 			reads = *user.Spec.Read
@@ -87,32 +96,62 @@ func (g *Granter) resolveUserAccesses(log logr.Logger, users []lunarwayv1alpha1.
 		if !deleting {
 			accesses, err := granter.groupAccesses(log, user.Namespace, reads, writes)
 			if err != nil {
-				result = multierr.Append(result, fmt.Errorf("resolve grants for %s/%s: %w", user.Namespace, user.Name, err))
+				activeErr = multierr.Append(activeErr, fmt.Errorf("resolve grants for %s/%s: %w", user.Namespace, user.Name, err))
+			}
+
+			updatedHosts := slices.Clone(knownHosts)
+			for host := range accesses {
+				if _, managed := g.HostCredentials[host]; managed {
+					updatedHosts = append(updatedHosts, host)
+				}
+			}
+			slices.Sort(updatedHosts)
+			updatedHosts = slices.Compact(updatedHosts)
+			if !slices.Equal(knownHosts, updatedHosts) {
+				if err := recordHosts(user, updatedHosts); err != nil {
+					activeErr = multierr.Append(activeErr, fmt.Errorf("record grant hosts for %s/%s: %w", user.Namespace, user.Name, err))
+					continue
+				}
+				knownHosts = updatedHosts
 			}
 			for host, grants := range accesses {
 				hosts[host] = append(hosts[host], grants...)
 			}
 		}
 
-		// Reconcile hosts that could still hold a grant after an expiry or
-		// deletion, even if the desired grant set on that host is empty.
+		if deleting {
+			for _, host := range knownHosts {
+				g.addCleanupHost(hosts, host)
+			}
+		}
 		for _, access := range slices.Concat(reads, mapToAccessSpec(writes)) {
 			if !deleting && (access.Stop.IsZero() || !now.After(access.Stop.Time)) {
 				continue
 			}
 			host, err := g.ResourceResolver(access.Host, user.Namespace)
-			if err != nil {
-				result = multierr.Append(result, fmt.Errorf("resolve former grant host for %s/%s: %w", user.Namespace, user.Name, err))
+			if kube.IsMissingReference(err) {
+				for _, knownHost := range knownHosts {
+					g.addCleanupHost(hosts, knownHost)
+				}
+				log.Info("Former grant host reference is missing", "namespace", user.Namespace, "declaration", user.Name, "recordedHosts", knownHosts)
 				continue
 			}
-			if _, managed := g.HostCredentials[host]; managed {
-				if _, present := hosts[host]; !present {
-					hosts[host] = nil
-				}
+			if err != nil {
+				cleanupErr = multierr.Append(cleanupErr, fmt.Errorf("resolve former grant host for %s/%s: %w", user.Namespace, user.Name, err))
+				continue
 			}
+			g.addCleanupHost(hosts, host)
 		}
 	}
-	return hosts, result
+	return hosts, activeErr, cleanupErr
+}
+
+func (g *Granter) addCleanupHost(hosts HostAccess, host string) {
+	if _, managed := g.HostCredentials[host]; managed {
+		if _, present := hosts[host]; !present {
+			hosts[host] = nil
+		}
+	}
 }
 
 func (g *Granter) connectToServer(ctx context.Context, host string) (*sql.Conn, serverIdentity, func(), error) {
