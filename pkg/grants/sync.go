@@ -1,8 +1,11 @@
 package grants
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 	lunarwayv1alpha1 "go.lunarway.com/postgresql-controller/api/v1alpha1"
@@ -10,117 +13,142 @@ import (
 	"go.uber.org/multierr"
 )
 
-// SyncUser syncronizes a PostgreSQL user's access requests against the roles
-// defined in the host instances. Any excessive roles are removed and missing
-// ones are added.
-func (g *Granter) SyncUser(log logr.Logger, namespace, rolePrefix string, user lunarwayv1alpha1.PostgreSQLUser) error {
-	prefixedUsername := fmt.Sprintf("%s%s", rolePrefix, user.Spec.Name)
-	log.Info(fmt.Sprintf("Syncing user %s", prefixedUsername), "user", user)
-	//   resolve required grants taking expiration into account
-	//   diff against existing
-	//   revoke/grant what is needed
-	read := []lunarwayv1alpha1.AccessSpec{}
-	if user.Spec.Read != nil {
-		read = *user.Spec.Read
-	}
-	write := []lunarwayv1alpha1.WriteAccessSpec{}
-	if user.Spec.Write != nil {
-		write = *user.Spec.Write
-	}
-	accesses, err := g.groupAccesses(log, namespace, read, write)
-	if err != nil {
-		if len(accesses) == 0 {
-			return fmt.Errorf("group accesses: %w", err)
-		}
-		log.Error(err, "Some access requests could not be resolved. Continuating with the resolved ones")
-	}
-	log.Info(fmt.Sprintf("Found access requests for %d hosts", len(accesses)))
-
-	hosts, err := g.connectToHosts(log, accesses)
-	if err != nil {
-		return fmt.Errorf("connect to hosts: %w", err)
-	}
-	defer func() {
-		err := closeConnectionToHosts(hosts)
-		if err != nil {
-			log.Error(err, "failed to close connection to hosts")
-		}
-	}()
-
-	err = g.setRolesOnHosts(log, prefixedUsername, accesses, hosts)
-	if err != nil {
-		return fmt.Errorf("grant access on host: %w", err)
-	}
-
-	return nil
+type serverIdentity struct {
+	address string
+	port    int
+	started time.Time
 }
 
-func (g *Granter) connectToHosts(log logr.Logger, accesses HostAccess) (map[string]*sql.DB, error) {
-	hosts := make(map[string]*sql.DB)
-	var errs error
-	for host, access := range accesses {
-		// the zero index is safe as accesses are grouped by access requests so any
-		// host in the map has at least one ReadWriteAccess item
-		database := access[0].Database.Name
-		credentials, ok := g.HostCredentials[host]
-		if !ok {
-			errs = multierr.Append(errs, fmt.Errorf("no credentials for host '%s'", host))
+type serverAccess struct {
+	host    string
+	conn    *sql.Conn
+	schemas []postgres.DatabaseSchema
+}
+
+// SyncUsers reconciles the union of grants from all resources for one login.
+// ConfigMap references and database discovery still use each resource's namespace.
+func (g *Granter) SyncUsers(ctx context.Context, log logr.Logger, roleName string, users []lunarwayv1alpha1.PostgreSQLUser) error {
+	hostAccesses, resolveErr := g.resolveUserAccesses(log, users)
+	result := resolveErr
+	canRevoke := resolveErr == nil
+	servers := make(map[serverIdentity]*serverAccess)
+	for host, accesses := range hostAccesses {
+		conn, identity, closeConn, err := g.connectToServer(ctx, host)
+		if err != nil {
+			result = multierr.Append(result, fmt.Errorf("resolve PostgreSQL server for %q: %w", host, err))
+			// This endpoint might be an alias for a reachable server. Its
+			// unresolved grants must not be revoked on that server.
+			canRevoke = canRevoke && len(accesses) == 0
 			continue
 		}
-		connectionString := postgres.ConnectionString{
-			Host:     host,
-			Database: database,
-			User:     credentials.User,
-			Password: credentials.Password,
+		defer closeConn()
+
+		server := servers[identity]
+		if server == nil {
+			server = &serverAccess{host: host, conn: conn}
+			servers[identity] = server
 		}
-		db, err := postgres.Connect(connectionString)
-		if err != nil {
-			errs = multierr.Append(errs, fmt.Errorf("connect to %s: %w", connectionString, err))
-			continue
+		for _, access := range accesses {
+			if !slices.Contains(server.schemas, access.Database) {
+				server.schemas = append(server.schemas, access.Database)
+			}
 		}
-		hosts[host] = db
 	}
-	return hosts, errs
+
+	for _, server := range servers {
+		log := log.WithValues("host", server.host)
+		if err := postgres.SyncRole(ctx, log, server.conn, roleName, g.StaticRoles, server.schemas, canRevoke); err != nil {
+			result = multierr.Append(result, fmt.Errorf("sync role on %q: %w", server.host, err))
+		}
+	}
+	return result
 }
 
-func closeConnectionToHosts(hosts map[string]*sql.DB) error {
-	var errs error
-	for name, conn := range hosts {
-		err := conn.Close()
-		if err != nil {
-			errs = multierr.Append(errs, fmt.Errorf("host %s: %w", name, err))
+func (g *Granter) resolveUserAccesses(log logr.Logger, users []lunarwayv1alpha1.PostgreSQLUser) (HostAccess, error) {
+	// Use a single instant so that identifying expired grants and resolving
+	// active grants agree, including when a write window closes during a sync.
+	now := g.Now()
+	granter := *g
+	granter.Now = func() time.Time { return now }
+
+	hosts := make(HostAccess)
+	var result error
+	for _, user := range users {
+		var reads []lunarwayv1alpha1.AccessSpec
+		if user.Spec.Read != nil {
+			reads = *user.Spec.Read
+		}
+		var writes []lunarwayv1alpha1.WriteAccessSpec
+		if user.Spec.Write != nil {
+			writes = *user.Spec.Write
+		}
+
+		deleting := !user.DeletionTimestamp.IsZero()
+		if !deleting {
+			accesses, err := granter.groupAccesses(log, user.Namespace, reads, writes)
+			if err != nil {
+				result = multierr.Append(result, fmt.Errorf("resolve grants for %s/%s: %w", user.Namespace, user.Name, err))
+			}
+			for host, grants := range accesses {
+				hosts[host] = append(hosts[host], grants...)
+			}
+		}
+
+		// Reconcile hosts that could still hold a grant after an expiry or
+		// deletion, even if the desired grant set on that host is empty.
+		for _, access := range slices.Concat(reads, mapToAccessSpec(writes)) {
+			if !deleting && (access.Stop.IsZero() || !now.After(access.Stop.Time)) {
+				continue
+			}
+			host, err := g.ResourceResolver(access.Host, user.Namespace)
+			if err != nil {
+				result = multierr.Append(result, fmt.Errorf("resolve former grant host for %s/%s: %w", user.Namespace, user.Name, err))
+				continue
+			}
+			if _, managed := g.HostCredentials[host]; managed {
+				if _, present := hosts[host]; !present {
+					hosts[host] = nil
+				}
+			}
 		}
 	}
-	return errs
+	return hosts, result
 }
 
-func (g *Granter) setRolesOnHosts(log logr.Logger, name string, accesses HostAccess, hosts map[string]*sql.DB) error {
-	var errs error
-	for host, access := range accesses {
-		log = log.WithValues("host", host)
-		connection, ok := hosts[host]
-		if !ok {
-			return fmt.Errorf("connection for host %s not found", host)
-		}
-		err := postgres.Role(log, connection, name, g.StaticRoles, databaseSchemas(access))
-		if err != nil {
-			errs = multierr.Append(errs, fmt.Errorf("grant roles: %w", err))
-		}
+func (g *Granter) connectToServer(ctx context.Context, host string) (*sql.Conn, serverIdentity, func(), error) {
+	credentials, ok := g.HostCredentials[host]
+	if !ok {
+		return nil, serverIdentity{}, nil, fmt.Errorf("host is not configured")
 	}
-	if errs != nil {
-		return errs
+	connectionString := postgres.ConnectionString{
+		Host:     host,
+		Database: "postgres",
+		User:     credentials.User,
+		Password: credentials.Password,
 	}
-	return nil
-}
+	db, err := sql.Open("postgres", connectionString.Raw())
+	if err != nil {
+		return nil, serverIdentity{}, nil, err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		db.Close()
+		return nil, serverIdentity{}, nil, err
+	}
+	closeConn := func() {
+		conn.Close()
+		db.Close()
+	}
 
-func databaseSchemas(accesses []ReadWriteAccess) []postgres.DatabaseSchema {
-	var ds []postgres.DatabaseSchema
-	for _, access := range accesses {
-		ds = append(ds, postgres.DatabaseSchema{
-			Name:       access.Database.Name,
-			Schema:     access.Database.Schema,
-			Privileges: access.Database.Privileges,
-		})
+	// Identify servers through their live connections so DNS aliases can share
+	// one grant set. Reuse the connection for the role update across failovers.
+	var identity serverIdentity
+	err = conn.QueryRowContext(ctx, `SELECT host(inet_server_addr()), inet_server_port(), pg_postmaster_start_time()`).
+		Scan(&identity.address, &identity.port, &identity.started)
+	if err != nil {
+		closeConn()
+		return nil, serverIdentity{}, nil, err
 	}
-	return ds
+	identity.started = identity.started.UTC()
+	return conn, identity, closeConn, nil
 }

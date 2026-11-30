@@ -61,7 +61,10 @@ type PostgreSQLUserReconciler struct {
 	AWSLoginRoles      []string
 }
 
-const userFinalizer = "postgresqluser.lunar.tech/finalizer"
+const (
+	userFinalizer = "postgresqluser.lunar.tech/finalizer"
+	userNameField = "spec.name"
+)
 
 //+kubebuilder:rbac:groups=postgresql.lunar.tech,resources=postgresqlusers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=postgresql.lunar.tech,resources=postgresqlusers/status,verbs=get;update;patch
@@ -87,10 +90,17 @@ func (r *PostgreSQLUserReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *PostgreSQLUserReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &postgresqlv1alpha1.PostgreSQLUser{}, userNameField, indexUserName); err != nil {
+		return fmt.Errorf("index PostgreSQLUser names: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&postgresqlv1alpha1.PostgreSQLUser{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}). //explicitly set to 1 (which is also the default) because our reconciliation process is not necessarily concurrency safe.
 		Complete(r)
+}
+
+func indexUserName(object client.Object) []string {
+	return []string{object.(*postgresqlv1alpha1.PostgreSQLUser).Spec.Name}
 }
 
 func inList(haystack []string, needle string) bool {
@@ -118,9 +128,35 @@ func (r *PostgreSQLUserReconciler) reconcile(ctx context.Context, reqLogger logr
 		return ctrl.Result{}, err
 	}
 
-	// User instance created or updated
+	deleting := !user.DeletionTimestamp.IsZero()
+	if !inList(user.Finalizers, userFinalizer) {
+		if deleting {
+			return ctrl.Result{}, nil
+		}
+		controllerutil.AddFinalizer(user, userFinalizer)
+		if err := r.Update(ctx, user); err != nil {
+			return ctrl.Result{}, err
+		}
+		return requeueResult(), nil
+	}
+
+	// The login is shared by all resources with this name, even across
+	// namespaces. A resource contributes grants once it has a finalizer.
+	var users postgresqlv1alpha1.PostgreSQLUserList
+	if err := r.List(ctx, &users, client.MatchingFields{userNameField: user.Spec.Name}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list resources for PostgreSQL user %q: %w", user.Spec.Name, err)
+	}
+	var declarations []postgresqlv1alpha1.PostgreSQLUser
+	hasActiveUser := false
+	for _, declaration := range users.Items {
+		hasActiveUser = hasActiveUser || declaration.DeletionTimestamp.IsZero()
+		if inList(declaration.Finalizers, userFinalizer) {
+			declarations = append(declarations, declaration)
+		}
+	}
+
+	roleName := strings.ReplaceAll(user.Spec.Name, ".", "_")
 	reqLogger = reqLogger.WithValues("user", user.Spec.Name, "rolePrefix", r.RolePrefix)
-	reqLogger.V(1).Info("Reconciling found PostgreSQLUser resource", "user", user.Spec.Name)
 
 	awsConfig := &aws.Config{
 		Region:      aws.String(r.AWSRegion),
@@ -133,57 +169,35 @@ func (r *PostgreSQLUserReconciler) reconcile(ctx context.Context, reqLogger logr
 		return ctrl.Result{}, fmt.Errorf("session initialization for region %s: %w", r.AWSRegion, err)
 	}
 
-	client := iam.NewClient(session, reqLogger, r.AWSAccountID, r.IAMPolicyPrefix)
-
-	markedToBeDeleted := user.GetDeletionTimestamp() != nil
-	if markedToBeDeleted {
-		if !inList(user.Finalizers, userFinalizer) {
-			return ctrl.Result{}, nil
-		}
-		// Run finalization logic for userFinalizer. If the
-		// finalization logic fails, don't remove the finalizer so
-		// that we can retry during the next reconciliation.
-		if err := r.finalizeUser(reqLogger, client, user); err != nil {
+	iamClient := iam.NewClient(session, reqLogger, r.AWSAccountID, r.IAMPolicyPrefix)
+	if deleting && !hasActiveUser {
+		if err := r.RemoveIAMUser(iamClient, r.AWSLoginRoles, user.Spec.Name); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
 
-		// Remove finalizer. Once all finalizers have been
-		// removed, the object will be deleted.
+	granterErr := r.Granter.SyncUsers(ctx, reqLogger, r.RolePrefix+roleName, declarations)
+	if deleting {
+		if granterErr != nil {
+			return ctrl.Result{}, granterErr
+		}
 		controllerutil.RemoveFinalizer(user, userFinalizer)
-		err := r.Update(ctx, user)
-		if err != nil {
+		if err := r.Update(ctx, user); err != nil {
 			return ctrl.Result{}, err
 		}
-
-		return requeueResult(), nil
+		reqLogger.Info("Successfully finalized PostgreSQLUser")
+		return ctrl.Result{}, nil
 	}
 
-	// Add finalizer for this CR
-	if !inList(user.Finalizers, userFinalizer) {
-		controllerutil.AddFinalizer(user, userFinalizer)
-
-		err = r.Update(ctx, user)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		return requeueResult(), nil
-	}
-
-	// We need to sanitize the user.Spec.Name to be a valid PostgreSQL role name
-	sanitizedUser := sanitizedUser(user)
-
-	// Error check in the bottom because we want aws policy to be set no matter what.
-	granterErr := r.Granter.SyncUser(reqLogger, request.Namespace, r.RolePrefix, *sanitizedUser)
-
-	awsPolicyErr := r.EnsureIAMUser(client, reqLogger, iam.EnsureUserConfig{
+	// Ensure the IAM policy even when PostgreSQL reconciliation fails.
+	awsPolicyErr := r.EnsureIAMUser(iamClient, reqLogger, iam.EnsureUserConfig{
 		PolicyBaseName:    r.AWSPolicyName,
 		Region:            r.AWSRegion,
 		AccountID:         r.AWSAccountID,
 		MaxUsersPerPolicy: 30,
 		RolePrefix:        r.RolePrefix,
 		AWSLoginRoles:     r.AWSLoginRoles,
-	}, user.Spec.Name, sanitizedUser.Spec.Name)
+	}, user.Spec.Name, roleName)
 
 	if granterErr != nil || awsPolicyErr != nil {
 		return ctrl.Result{}, fmt.Errorf("grantErr: %v, awsPolicyErr: %v", granterErr, awsPolicyErr)
@@ -200,28 +214,6 @@ func (r *PostgreSQLUserReconciler) getCredentials() *credentials.Credentials {
 		awsCredentials = credentials.NewStaticCredentials(r.AWSAccessKeyID, r.AWSSecretAccessKey, "")
 	}
 	return awsCredentials
-}
-
-func (r *PostgreSQLUserReconciler) finalizeUser(reqLogger logr.Logger, client *iam.Client, user *postgresqlv1alpha1.PostgreSQLUser) error {
-
-	err := r.RemoveIAMUser(client, r.AWSLoginRoles, user.Spec.Name)
-	if err != nil {
-		return err
-	}
-
-	reqLogger.Info("Successfully finalized PostgreSQLUser")
-
-	return nil
-}
-
-// sanitizedUser removes characters that are not valid in PostgreSQL role names.
-func sanitizedUser(raw *postgresqlv1alpha1.PostgreSQLUser) *postgresqlv1alpha1.PostgreSQLUser {
-	sanitizedUser := raw.DeepCopy()
-
-	// remove characters not allowed in PostgreSQL roles
-	sanitizedUser.Spec.Name = strings.ReplaceAll(sanitizedUser.Spec.Name, ".", "_")
-
-	return sanitizedUser
 }
 
 func requeueResult() ctrl.Result {
