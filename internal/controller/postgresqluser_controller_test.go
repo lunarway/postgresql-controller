@@ -693,6 +693,9 @@ func TestReconcile_crossNamespaceGrants(t *testing.T) {
 	assertMembership(bankRead, true)
 	assertMembership(bankWrite, false)
 
+	require.NoError(t, cl.Get(ctx, bankRequest.NamespacedName, bank))
+	require.Equal(t, bankHost, bank.Annotations[userGrantHostsAnnotation])
+	require.Equal(t, "true", bank.Annotations[userGrantHostsCompleteAnnotation])
 	require.NoError(t, cl.Delete(ctx, bankConfig))
 	require.NoError(t, cl.Delete(ctx, bank))
 	doReconcile(t, reconciler, bankRequest)
@@ -701,9 +704,16 @@ func TestReconcile_crossNamespaceGrants(t *testing.T) {
 	assertMembership(bankRead, false)
 	assert.Equal(t, 0, iamRemovals)
 
+	// Simulate a declaration that had grants before hosts were recorded.
+	require.NoError(t, cl.Get(ctx, prodRequest.NamespacedName, prod))
+	require.Equal(t, prodHost, prod.Annotations[userGrantHostsAnnotation])
+	delete(prod.Annotations, userGrantHostsAnnotation)
+	delete(prod.Annotations, userGrantHostsCompleteAnnotation)
+	require.NoError(t, cl.Update(ctx, prod))
 	require.NoError(t, cl.Delete(ctx, prodConfig))
 	require.NoError(t, cl.Delete(ctx, prod))
 	doReconcile(t, reconciler, prodRequest)
+	require.True(t, apierrors.IsNotFound(cl.Get(ctx, prodRequest.NamespacedName, prod)))
 	assertMembership(prodRead, false)
 	assert.Equal(t, 1, iamRemovals)
 }

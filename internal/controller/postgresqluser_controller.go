@@ -62,9 +62,10 @@ type PostgreSQLUserReconciler struct {
 }
 
 const (
-	userFinalizer            = "postgresqluser.lunar.tech/finalizer"
-	userNameField            = "spec.name"
-	userGrantHostsAnnotation = "postgresql.lunar.tech/grant-hosts"
+	userFinalizer                    = "postgresqluser.lunar.tech/finalizer"
+	userNameField                    = "spec.name"
+	userGrantHostsAnnotation         = "postgresql.lunar.tech/grant-hosts"
+	userGrantHostsCompleteAnnotation = "postgresql.lunar.tech/grant-hosts-complete"
 )
 
 //+kubebuilder:rbac:groups=postgresql.lunar.tech,resources=postgresqlusers,verbs=get;list;watch;create;update;patch;delete
@@ -135,6 +136,10 @@ func (r *PostgreSQLUserReconciler) reconcile(ctx context.Context, reqLogger logr
 			return ctrl.Result{}, nil
 		}
 		controllerutil.AddFinalizer(user, userFinalizer)
+		if user.Annotations == nil {
+			user.Annotations = make(map[string]string)
+		}
+		user.Annotations[userGrantHostsCompleteAnnotation] = "true"
 		if err := r.Update(ctx, user); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -154,8 +159,9 @@ func (r *PostgreSQLUserReconciler) reconcile(ctx context.Context, reqLogger logr
 		hasActiveUser = hasActiveUser || declaration.DeletionTimestamp.IsZero()
 		if inList(declaration.Finalizers, userFinalizer) {
 			declarations = append(declarations, grants.UserDeclaration{
-				User:       declaration,
-				GrantHosts: strings.Fields(declaration.Annotations[userGrantHostsAnnotation]),
+				User:               declaration,
+				GrantHosts:         strings.Fields(declaration.Annotations[userGrantHostsAnnotation]),
+				GrantHostsComplete: declaration.Annotations[userGrantHostsCompleteAnnotation] == "true",
 			})
 		}
 	}

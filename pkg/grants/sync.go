@@ -29,6 +29,9 @@ type serverAccess struct {
 type UserDeclaration struct {
 	User       *lunarwayv1alpha1.PostgreSQLUser
 	GrantHosts []string
+	// GrantHostsComplete is set when the controller tracked this declaration
+	// from the first grant. Older declarations may have unrecorded hosts.
+	GrantHostsComplete bool
 }
 
 // SyncUsers reconciles the union of grants from all resources for one login.
@@ -80,6 +83,7 @@ func (g *Granter) resolveUserAccesses(log logr.Logger, users []UserDeclaration, 
 
 	hosts := make(HostAccess)
 	var activeErr, cleanupErr error
+	checkAllManagedHosts := false
 	for _, declaration := range users {
 		user := declaration.User
 		knownHosts := declaration.GrantHosts
@@ -130,6 +134,9 @@ func (g *Granter) resolveUserAccesses(log logr.Logger, users []UserDeclaration, 
 			}
 			host, err := g.ResourceResolver(access.Host, user.Namespace)
 			if kube.IsMissingReference(err) {
+				if !declaration.GrantHostsComplete {
+					checkAllManagedHosts = true
+				}
 				for _, knownHost := range knownHosts {
 					g.addCleanupHost(hosts, knownHost)
 				}
@@ -140,6 +147,15 @@ func (g *Granter) resolveUserAccesses(log logr.Logger, users []UserDeclaration, 
 				cleanupErr = multierr.Append(cleanupErr, fmt.Errorf("resolve former grant host for %s/%s: %w", user.Namespace, user.Name, err))
 				continue
 			}
+			g.addCleanupHost(hosts, host)
+		}
+	}
+	if checkAllManagedHosts {
+		// Older declarations may have applied grants before host tracking.
+		// Use the configured hosts as candidates and preserve the desired
+		// grants already collected from all surviving declarations.
+		log.Info("Checking configured hosts for grants from an untracked declaration")
+		for host := range g.HostCredentials {
 			g.addCleanupHost(hosts, host)
 		}
 	}
