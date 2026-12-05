@@ -1,12 +1,14 @@
 package grants
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	lunarwayv1alpha1 "go.lunarway.com/postgresql-controller/api/v1alpha1"
 	"go.lunarway.com/postgresql-controller/pkg/kube"
 	"go.lunarway.com/postgresql-controller/pkg/postgres"
@@ -766,115 +768,28 @@ func TestGranter_groupAccesses_errors(t *testing.T) {
 	assert.Equal(t, HostAccess(nil), output, "output map not as expected")
 }
 
-func TestGranter_connectToHosts(t *testing.T) {
-	test.Integration(t)
-	tt := []struct {
-		name            string
-		credentials     map[string]postgres.Credentials
-		hostAccess      HostAccess
-		connectionCount int
-		err             error
-	}{
-		{
-			name: "single host with credentials",
-			credentials: map[string]postgres.Credentials{
-				"localhost:5432": {
-					User:     "iam_creator",
-					Password: "iam_creator",
-				},
-			},
-			hostAccess: HostAccess{
-				"localhost:5432": []ReadWriteAccess{
-					{
-						Host: "localhost:5432",
-						Database: postgres.DatabaseSchema{
-							Name: "postgres",
-						},
-					},
-				},
-			},
-			connectionCount: 1,
-			err:             nil,
-		},
-		{
-			name: "multiple hosts without upstream",
-			credentials: map[string]postgres.Credentials{
-				"localhost:5432": {
-					User:     "iam_creator",
-					Password: "iam_creator",
-				},
-				"unknown": {
-					User:     "iam_creator",
-					Password: "12345678",
-				},
-			},
-			hostAccess: HostAccess{
-				"localhost:5432": []ReadWriteAccess{
-					{
-						Host: "localhost:5432",
-						Database: postgres.DatabaseSchema{
-							Name: "postgres",
-						},
-					}},
-				"unknown": []ReadWriteAccess{
-					{
-						Host: "unknown",
-						Database: postgres.DatabaseSchema{
-							Name: "postgres",
-						},
-					}},
-			},
-			connectionCount: 1,
-			err:             fmt.Errorf("connect to postgresql://iam_creator:********@unknown/postgres?sslmode=disable: dial tcp:"),
-		},
-		{
-			name:        "missing credentials",
-			credentials: map[string]postgres.Credentials{},
-			hostAccess: HostAccess{
-				"localhost:5432": []ReadWriteAccess{
-					{
-						Host: "localhost:5432",
-						Database: postgres.DatabaseSchema{
-							Name: "postgres",
-						},
-					},
-				},
-			},
-			connectionCount: 0,
-			err:             fmt.Errorf("no credentials for host 'localhost:5432'"),
+func TestGranter_connectToServer(t *testing.T) {
+	host := test.Integration(t)
+	granter := Granter{
+		HostCredentials: map[string]postgres.Credentials{
+			host: {User: "iam_creator", Password: "iam_creator"},
 		},
 	}
-	for _, tc := range tt {
-		t.Run(tc.name, func(t *testing.T) {
-			logger := test.NewLogger(t)
+	conn, identity, closeConn, err := granter.connectToServer(context.Background(), host)
+	require.NoError(t, err)
+	t.Cleanup(closeConn)
+	assert.NotNil(t, conn)
+	assert.NotEmpty(t, identity.address)
+	assert.Positive(t, identity.port)
+	assert.False(t, identity.started.IsZero())
 
-			r := Granter{
-				Now:             time.Now,
-				HostCredentials: tc.credentials,
-			}
+	_, _, _, err = granter.connectToServer(context.Background(), "unconfigured")
+	assert.ErrorContains(t, err, "host is not configured")
 
-			// act
-			connections, err := r.connectToHosts(logger, tc.hostAccess)
-
-			defer func() {
-				for _, db := range connections {
-					db.Close()
-				}
-			}()
-
-			// assert
-			t.Logf("Connections: %v", connections)
-			if tc.err != nil {
-				if !assert.Error(t, err, "an output error was expected") {
-					return
-				}
-				assert.Contains(t, err.Error(), tc.err.Error(), "error not as expected")
-			} else {
-				assert.NoError(t, err, "unexpected output error")
-			}
-			assert.Len(t, connections, tc.connectionCount, "connection count not as expected")
-		})
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, _, err = granter.connectToServer(ctx, host)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 // TestGranter_groupAccesses_partialErrors tests that GroupAccesses returns a
