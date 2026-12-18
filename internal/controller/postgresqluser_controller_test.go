@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -17,11 +18,14 @@ import (
 	"go.lunarway.com/postgresql-controller/pkg/kube"
 	"go.lunarway.com/postgresql-controller/pkg/postgres"
 	"go.lunarway.com/postgresql-controller/test"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -116,7 +120,7 @@ func TestReconcile_badConfigmapReference(t *testing.T) {
 	s := scheme.Scheme
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, database1Resource)
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, userResource)
-	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, &lunarwayv1alpha1.PostgreSQLDatabaseList{})
+	require.NoError(t, lunarwayv1alpha1.AddToScheme(s))
 
 	// Add tracked objects to the fake client simulating their existence in a k8s
 	// cluster
@@ -126,6 +130,7 @@ func TestReconcile_badConfigmapReference(t *testing.T) {
 		userResource,
 	}
 	cl := fake.NewClientBuilder().
+		WithIndex(&lunarwayv1alpha1.PostgreSQLUser{}, userNameField, indexUserName).
 		WithRuntimeObjects(objs...).
 		Build()
 
@@ -233,7 +238,7 @@ func TestReconcile_rolePrefix(t *testing.T) {
 	s := scheme.Scheme
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, database1Resource)
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, userResource)
-	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, &lunarwayv1alpha1.PostgreSQLDatabaseList{})
+	require.NoError(t, lunarwayv1alpha1.AddToScheme(s))
 
 	// Add tracked objects to the fake client simulating their existence in a k8s
 	// cluster
@@ -242,6 +247,7 @@ func TestReconcile_rolePrefix(t *testing.T) {
 		userResource,
 	}
 	cl := fake.NewClientBuilder().
+		WithIndex(&lunarwayv1alpha1.PostgreSQLUser{}, userNameField, indexUserName).
 		WithRuntimeObjects(objs...).
 		Build()
 
@@ -352,7 +358,7 @@ func TestReconcile_dotInName(t *testing.T) {
 	s := scheme.Scheme
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, database1Resource)
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, userResource)
-	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, &lunarwayv1alpha1.PostgreSQLDatabaseList{})
+	require.NoError(t, lunarwayv1alpha1.AddToScheme(s))
 
 	// Add tracked objects to the fake client simulating their existence in a k8s
 	// cluster
@@ -361,6 +367,7 @@ func TestReconcile_dotInName(t *testing.T) {
 		userResource,
 	}
 	cl := fake.NewClientBuilder().
+		WithIndex(&lunarwayv1alpha1.PostgreSQLUser{}, userNameField, indexUserName).
 		WithRuntimeObjects(objs...).
 		Build()
 
@@ -500,7 +507,7 @@ func TestReconcile_multipleDatabaseResources(t *testing.T) {
 	s := scheme.Scheme
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, database1Resource)
 	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, userResource)
-	s.AddKnownTypes(lunarwayv1alpha1.GroupVersion, &lunarwayv1alpha1.PostgreSQLDatabaseList{})
+	require.NoError(t, lunarwayv1alpha1.AddToScheme(s))
 
 	// Add tracked objects to the fake client simulating their existence in a k8s
 	// cluster
@@ -510,6 +517,7 @@ func TestReconcile_multipleDatabaseResources(t *testing.T) {
 		userResource,
 	}
 	cl := fake.NewClientBuilder().
+		WithIndex(&lunarwayv1alpha1.PostgreSQLUser{}, userNameField, indexUserName).
 		WithRuntimeObjects(objs...).
 		Build()
 
@@ -557,6 +565,157 @@ func TestReconcile_multipleDatabaseResources(t *testing.T) {
 	// assert that the user can connect to both databases
 	assertAccess(t, host, database1Name, userName)
 	assertAccess(t, host, database2Name, userName)
+}
+
+func TestReconcile_crossNamespaceGrants(t *testing.T) {
+	host := test.Integration(t)
+	_, port, err := net.SplitHostPort(host)
+	require.NoError(t, err)
+	prodHost := net.JoinHostPort("localhost", port)
+	bankHost := net.JoinHostPort("127.0.0.1", port)
+	now := time.Now()
+	name := fmt.Sprintf("developer_%d", now.UnixNano())
+	stop := metav1.NewTime(now.Add(time.Hour))
+	hostRef := lunarwayv1alpha1.ResourceVar{
+		ValueFrom: &lunarwayv1alpha1.ResourceVarSource{
+			ConfigMapKeyRef: &lunarwayv1alpha1.KeySelector{Name: "database", Key: "db.host"},
+		},
+	}
+
+	declaration := func(namespace, endpoint string) (*lunarwayv1alpha1.PostgreSQLUser, *lunarwayv1alpha1.PostgreSQLDatabase, *corev1.ConfigMap) {
+		dbName := namespace + "_" + name
+		seededDatabase(t, host, dbName, dbName, managerRole)
+		user := &lunarwayv1alpha1.PostgreSQLUser{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec: lunarwayv1alpha1.PostgreSQLUserSpec{
+				Name: name,
+				Read: &[]lunarwayv1alpha1.AccessSpec{{Host: hostRef, AllDatabases: &trueValue}},
+			},
+		}
+		database := &lunarwayv1alpha1.PostgreSQLDatabase{
+			ObjectMeta: metav1.ObjectMeta{Name: dbName, Namespace: namespace},
+			Spec:       lunarwayv1alpha1.PostgreSQLDatabaseSpec{Name: dbName, Host: hostRef},
+			Status:     lunarwayv1alpha1.PostgreSQLDatabaseStatus{Phase: lunarwayv1alpha1.PostgreSQLDatabasePhaseRunning},
+		}
+		config := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: namespace},
+			Data:       map[string]string{"db.host": endpoint},
+		}
+		return user, database, config
+	}
+	prod, prodDB, prodConfig := declaration("prod", prodHost)
+	bank, bankDB, bankConfig := declaration("bank", bankHost)
+	bank.Spec.Write = &[]lunarwayv1alpha1.WriteAccessSpec{{
+		AccessSpec: lunarwayv1alpha1.AccessSpec{
+			Host:     hostRef,
+			Database: lunarwayv1alpha1.ResourceVar{Value: bankDB.Spec.Name},
+			Schema:   lunarwayv1alpha1.ResourceVar{Value: bankDB.Spec.Name},
+			Stop:     &stop,
+		},
+	}}
+
+	s := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(s))
+	require.NoError(t, lunarwayv1alpha1.AddToScheme(s))
+	cl := fake.NewClientBuilder().WithScheme(s).
+		WithIndex(&lunarwayv1alpha1.PostgreSQLUser{}, userNameField, indexUserName).
+		WithObjects(prod, bank, prodDB, bankDB, prodConfig, bankConfig).Build()
+	credentials := postgres.Credentials{User: "iam_creator", Password: "iam_creator"}
+	iamRemovals := 0
+	reconciler := &PostgreSQLUserReconciler{
+		Client:     cl,
+		RolePrefix: "iam_developer_",
+		Granter: grants.Granter{
+			AllDatabasesReadEnabled: true,
+			Now:                     func() time.Time { return now },
+			HostCredentials:         map[string]postgres.Credentials{prodHost: credentials, bankHost: credentials},
+			AllDatabases: func(namespace string) ([]lunarwayv1alpha1.PostgreSQLDatabase, error) {
+				return kube.PostgreSQLDatabases(cl, namespace)
+			},
+			ResourceResolver: func(resource lunarwayv1alpha1.ResourceVar, namespace string) (string, error) {
+				return kube.ResourceValue(cl, resource, namespace)
+			},
+		},
+		EnsureIAMUser: func(*iam.Client, logr.Logger, iam.EnsureUserConfig, string, string) error { return nil },
+		RemoveIAMUser: func(_ *iam.Client, _ []string, username string) error {
+			require.Equal(t, name, username)
+			iamRemovals++
+			return nil
+		},
+	}
+
+	db, err := postgres.Connect(postgres.ConnectionString{
+		Host: host, Database: "postgres", User: credentials.User, Password: credentials.Password,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	assertMembership := func(grant string, expected bool) {
+		t.Helper()
+		var member bool
+		err := db.QueryRow("SELECT pg_has_role($1, $2, 'MEMBER')", reconciler.RolePrefix+name, grant).Scan(&member)
+		require.NoError(t, err)
+		assert.Equal(t, expected, member, "membership in %s", grant)
+	}
+	prodRequest := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(prod)}
+	bankRequest := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(bank)}
+	prodRead := prodDB.Spec.Name + "_read"
+	bankRead := bankDB.Spec.Name + "_read"
+	bankWrite := bankDB.Spec.Name + "_readwrite"
+
+	doReconcile(t, reconciler, prodRequest)
+	assertMembership(prodRead, true)
+	assertMembership(bankRead, false)
+
+	doReconcile(t, reconciler, bankRequest)
+	assertMembership(prodRead, true)
+	assertMembership(bankRead, true)
+	assertMembership(bankWrite, true)
+
+	// Reconciliation from either namespace should keep the same grants.
+	doReconcile(t, reconciler, prodRequest)
+	assertMembership(bankRead, true)
+	assertMembership(bankWrite, true)
+
+	// An incomplete namespace lookup must not revoke the missing grants.
+	ctx := context.Background()
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(bankConfig), bankConfig))
+	delete(bankConfig.Data, "db.host")
+	require.NoError(t, cl.Update(ctx, bankConfig))
+	_, err = reconciler.Reconcile(ctx, prodRequest)
+	require.ErrorContains(t, err, "resolve grants for bank/")
+	assertMembership(bankRead, true)
+	assertMembership(bankWrite, true)
+	bankConfig.Data = map[string]string{"db.host": bankHost}
+	require.NoError(t, cl.Update(ctx, bankConfig))
+
+	now = stop.Add(time.Second)
+	doReconcile(t, reconciler, prodRequest)
+	assertMembership(bankRead, true)
+	assertMembership(bankWrite, false)
+
+	require.NoError(t, cl.Get(ctx, bankRequest.NamespacedName, bank))
+	require.Equal(t, bankHost, bank.Annotations[userGrantHostsAnnotation])
+	require.Equal(t, "true", bank.Annotations[userGrantHostsCompleteAnnotation])
+	require.NoError(t, cl.Delete(ctx, bankConfig))
+	require.NoError(t, cl.Delete(ctx, bank))
+	doReconcile(t, reconciler, bankRequest)
+	require.True(t, apierrors.IsNotFound(cl.Get(ctx, bankRequest.NamespacedName, bank)))
+	assertMembership(prodRead, true)
+	assertMembership(bankRead, false)
+	assert.Equal(t, 0, iamRemovals)
+
+	// Simulate a declaration that had grants before hosts were recorded.
+	require.NoError(t, cl.Get(ctx, prodRequest.NamespacedName, prod))
+	require.Equal(t, prodHost, prod.Annotations[userGrantHostsAnnotation])
+	delete(prod.Annotations, userGrantHostsAnnotation)
+	delete(prod.Annotations, userGrantHostsCompleteAnnotation)
+	require.NoError(t, cl.Update(ctx, prod))
+	require.NoError(t, cl.Delete(ctx, prodConfig))
+	require.NoError(t, cl.Delete(ctx, prod))
+	doReconcile(t, reconciler, prodRequest)
+	require.True(t, apierrors.IsNotFound(cl.Get(ctx, prodRequest.NamespacedName, prod)))
+	assertMembership(prodRead, false)
+	assert.Equal(t, 1, iamRemovals)
 }
 
 // seededDatabase creates a database with name along with a 'movies' table owned
