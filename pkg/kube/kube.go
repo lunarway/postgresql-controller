@@ -20,6 +20,11 @@ var (
 	errUnknownKey = ctrerrors.NewTemporary(ctrerrors.NewInvalid(errors.New("unknown key")))
 )
 
+// IsMissingReference reports when a ResourceVar has no current value.
+func IsMissingReference(err error) bool {
+	return errors.Is(err, ErrNoValue) || errors.Is(err, errNotFound) || errors.Is(err, errUnknownKey)
+}
+
 // ResourceValue returns the value of a ResourceVar in a specific namespace.
 func ResourceValue(client client.Client, resource lunarwayv1alpha1.ResourceVar, namespace string) (string, error) {
 	if resource.Value != "" {

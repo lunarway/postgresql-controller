@@ -17,7 +17,6 @@ type Granter struct {
 	AllDatabasesWriteEnabled bool
 	ExtendedWritesEnabled    bool
 	AllDatabases             func(namespace string) ([]lunarwayv1alpha1.PostgreSQLDatabase, error)
-	AllUsers                 func(namespace string) ([]lunarwayv1alpha1.PostgreSQLUser, error)
 	ResourceResolver         func(resource lunarwayv1alpha1.ResourceVar, namespace string) (string, error)
 
 	StaticRoles     []string
@@ -219,10 +218,10 @@ var _ error = &AccessError{}
 
 func (err *AccessError) Error() string {
 	host := err.Access.Host.Value
-	if host == "" && err.Access.Host.ValueFrom.SecretKeyRef != nil {
+	if host == "" && err.Access.Host.ValueFrom != nil && err.Access.Host.ValueFrom.SecretKeyRef != nil {
 		host = fmt.Sprintf("from secret '%s' key '%s'", err.Access.Host.ValueFrom.SecretKeyRef.Name, err.Access.Host.ValueFrom.SecretKeyRef.Key)
 	}
-	if host == "" && err.Access.Host.ValueFrom.ConfigMapKeyRef != nil {
+	if host == "" && err.Access.Host.ValueFrom != nil && err.Access.Host.ValueFrom.ConfigMapKeyRef != nil {
 		host = fmt.Sprintf("from config map '%s' key '%s'", err.Access.Host.ValueFrom.ConfigMapKeyRef.Name, err.Access.Host.ValueFrom.ConfigMapKeyRef.Key)
 	}
 	return fmt.Sprintf("access to host %s: %v", host, err.Err)

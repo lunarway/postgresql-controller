@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -95,37 +96,55 @@ func (p Privilege) String() string {
 	}
 }
 
+type roleConnection interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 func Role(log logr.Logger, db *sql.DB, name string, roles []string, databases []DatabaseSchema) error {
-	log.V(1).Info(fmt.Sprintf("Creating role %s", name))
-	query := fmt.Sprintf("CREATE ROLE %s WITH LOGIN", name)
-	_, err := db.Exec(query)
-	if err != nil {
-		pqError, ok := err.(*pq.Error)
-		if !ok || pqError.Code.Name() != "duplicate_object" {
-			return fmt.Errorf("create role %s: %w", name, err)
+	return syncRole(context.Background(), log, db, name, roles, databases, true, true)
+}
+
+// SyncRole reconciles a login on a previously identified PostgreSQL connection.
+// With no database grants it cleans up existing managed grants without creating
+// a login. Revocations require the caller to have resolved all desired grants.
+func SyncRole(ctx context.Context, log logr.Logger, conn *sql.Conn, name string, roles []string, databases []DatabaseSchema, revoke bool) error {
+	return syncRole(ctx, log, conn, name, roles, databases, len(databases) > 0, revoke)
+}
+
+func syncRole(ctx context.Context, log logr.Logger, db roleConnection, name string, roles []string, databases []DatabaseSchema, create, revoke bool) error {
+	if create {
+		log.V(1).Info(fmt.Sprintf("Creating role %s", name))
+		query := fmt.Sprintf("CREATE ROLE %s WITH LOGIN", name)
+		_, err := db.ExecContext(ctx, query)
+		if err != nil {
+			pqError, ok := err.(*pq.Error)
+			if !ok || pqError.Code.Name() != "duplicate_object" {
+				return fmt.Errorf("create role %s: %w", name, err)
+			}
+			log.V(1).Info(fmt.Sprintf("Role %s already exists", name), "errorCode", pqError.Code, "errorName", pqError.Code.Name())
+		} else {
+			log.V(1).Info(fmt.Sprintf("Role %s created", name))
 		}
-		log.V(1).Info(fmt.Sprintf("Role %s already exists", name), "errorCode", pqError.Code, "errorName", pqError.Code.Name())
-	} else {
-		log.V(1).Info(fmt.Sprintf("Role %s created", name))
 	}
 
 	// grant database access roles to created role
-	existingRoles, err := persistedRoles(db, name)
+	existingRoles, err := persistedRoles(ctx, db, name)
 	if err != nil {
 		return fmt.Errorf("get existing roles: %w", err)
 	}
 	grantableRoles, revokeableRoles := rolesDiff(log, existingRoles, roles, databases)
 	log.V(1).Info(fmt.Sprintf("Found %d grantable and %d revokable roles for %s", len(grantableRoles), len(revokeableRoles), name), "grantable", grantableRoles, "revokeable", revokeableRoles)
-	if len(grantableRoles) != 0 {
+	if create && len(grantableRoles) != 0 {
 		joinedRoles := strings.Join(grantableRoles, ",")
-		_, err = db.Exec(fmt.Sprintf("GRANT %s TO %s", joinedRoles, name))
+		_, err = db.ExecContext(ctx, fmt.Sprintf("GRANT %s TO %s", joinedRoles, name))
 		if err != nil {
 			return fmt.Errorf("grant access privileges '%s' to '%s': %w", joinedRoles, name, err)
 		}
 	}
-	if len(revokeableRoles) != 0 {
+	if revoke && len(revokeableRoles) != 0 {
 		joinedRoles := strings.Join(revokeableRoles, ",")
-		_, err = db.Exec(fmt.Sprintf("REVOKE %s FROM %s", joinedRoles, name))
+		_, err = db.ExecContext(ctx, fmt.Sprintf("REVOKE %s FROM %s", joinedRoles, name))
 		if err != nil {
 			return fmt.Errorf("revoke access privileges '%s' to '%s': %w", joinedRoles, name, err)
 		}
@@ -206,8 +225,8 @@ func contains(roles []string, role string) bool {
 	return false
 }
 
-func persistedRoles(db *sql.DB, name string) ([]string, error) {
-	rows, err := db.Query("SELECT rolname FROM pg_user JOIN pg_auth_members ON (pg_user.usesysid=pg_auth_members.member) JOIN pg_roles ON (pg_roles.oid=pg_auth_members.roleid) WHERE pg_user.usename=$1", name)
+func persistedRoles(ctx context.Context, db roleConnection, name string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT rolname FROM pg_user JOIN pg_auth_members ON (pg_user.usesysid=pg_auth_members.member) JOIN pg_roles ON (pg_roles.oid=pg_auth_members.roleid) WHERE pg_user.usename=$1", name)
 	if err != nil {
 		return nil, fmt.Errorf("select roles: %w", err)
 	}
